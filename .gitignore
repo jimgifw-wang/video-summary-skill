@@ -1,0 +1,7 @@
+tmp/
+*.wav
+*.pyc
+__pycache__/
+.venv/
+*.log
+showinfo.log
