@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-batch_runner.py — 批次影片摘要 Pipeline 控制器（Step 1-5）
+batch_runner.py — 批次影片摘要 Pipeline 控制器（Step 1-6）
 
 用法：
   python3 batch_runner.py [--dir DIR] [--count N] [--hours H] [--minutes M] [--scan-only]
@@ -8,6 +8,10 @@ batch_runner.py — 批次影片摘要 Pipeline 控制器（Step 1-5）
 暫停：Ctrl+C 一次（等目前 step 完成後停止）
 強停：Ctrl+C 兩次（立即中止）
 繼續：重新執行同樣指令，自動從中斷處接續
+
+Step 6（摘要撰寫）由 Claude Code 完成：
+  Steps 1-5 完成後，程式印出 timeline 並等待 Claude Code 寫入 summary.md，
+  偵測到檔案後自動繼續下一支。
 """
 
 import argparse
@@ -39,7 +43,11 @@ STEP_NAMES = {
     "screenshots":  "ffmpeg 場景截圖",
     "descriptions": "Ollama 截圖描述",
     "timeline":     "合併時間軸",
+    "summary":      "Claude Code 生成知識摘要",
 }
+
+SUMMARY_POLL_INTERVAL = 10    # 秒：偵測 summary.md 的輪詢間隔
+SUMMARY_TIMEOUT       = 3600  # 秒：Step 6 最長等待時間（60 分鐘）
 
 # ── Ctrl+C 處理 ────────────────────────────────────────────────────────────
 _interrupted  = False
@@ -101,7 +109,9 @@ def recount(status: dict):
          "in_progress": 0, "pending": 0, "errors": 0}
     for v in status["videos"].values():
         s = v["status"]
-        if s in c:
+        if s == "writing_summary":
+            c["pipeline_done"] += 1   # 歸類到同一欄位顯示
+        elif s in c:
             c[s] += 1
     status["stats"].update(c)
     status["stats"]["total"] = len(status["videos"])
@@ -278,7 +288,7 @@ def discover(video_dir: str, status: dict) -> int:
 
 def build_queue(status: dict) -> list:
     q = [(n, v) for n, v in status["videos"].items()
-         if v["status"] in ("pending", "processing")]
+         if v["status"] in ("pending", "processing", "pipeline_done", "writing_summary")]
     q.sort(key=lambda x: (
         x[1].get("duration_seconds") is None,
         x[1].get("duration_seconds") or 999999
@@ -341,9 +351,65 @@ def process_video(name: str, info: dict, status: dict) -> bool:
             info["steps_done"].append(step)
         atomic_save(status, STATUS_FILE)
 
-    # Pipeline 完成
+    # ── Step 6：Claude Code 生成知識摘要 ──────────────────────────────────
+    timeline_path = os.path.join(BASE_DIR, "tmp", name, "combined_timeline.txt")
+    summary_path  = str(Path(info["path"]).parent / f"{name}_summary.md")
+
+    # 若摘要已存在（resume 進來），直接確認完成
+    if summary_done(name, info["path"]):
+        print(f"  ✓ Step 6/6 {STEP_NAMES['summary']}（已完成，跳過）")
+    else:
+        # 印出 timeline 給 Claude Code 讀取
+        print(f"\n{'═'*60}")
+        print(f"  ▶ Step 6/6 {STEP_NAMES['summary']}")
+        print(f"{'─'*60}")
+        if os.path.exists(timeline_path):
+            with open(timeline_path, encoding="utf-8") as f:
+                print(f.read())
+        else:
+            print("  ⚠️  找不到 combined_timeline.txt")
+        print(f"{'═'*60}")
+        print(f"  📌 請將摘要寫入：{summary_path}")
+        print(f"{'═'*60}\n")
+
+        info["status"] = "writing_summary"
+        status["current"] = {"video": name, "step": 6,
+                             "step_name": STEP_NAMES["summary"],
+                             "started_at": datetime.now().isoformat()}
+        recount(status)
+        atomic_save(status, STATUS_FILE)
+        notify()  # 提醒 Claude Code 該行動了
+
+        # 輪詢等待 summary.md 出現
+        poll_start = time.time()
+        while True:
+            if _interrupted or _force_quit:
+                # 中斷時退回 pipeline_done，保留 tmp 暫存
+                info["status"] = "pipeline_done"
+                status["current"] = None
+                recount(status)
+                atomic_save(status, STATUS_FILE)
+                return False
+
+            if summary_done(name, info["path"]):
+                print(f"  ✅ Step 6/6 {STEP_NAMES['summary']} 完成")
+                break
+
+            elapsed = time.time() - poll_start
+            if elapsed > SUMMARY_TIMEOUT:
+                print(f"  ⏰ 等待摘要超時（{SUMMARY_TIMEOUT//60} 分鐘），"
+                      f"影片保留為 pipeline_done 狀態")
+                info["status"] = "pipeline_done"
+                status["current"] = None
+                recount(status)
+                atomic_save(status, STATUS_FILE)
+                return False
+
+            time.sleep(SUMMARY_POLL_INTERVAL)
+
+    # ── 全部完成 ────────────────────────────────────────────────────────────
     end = datetime.now()
-    info["status"] = "pipeline_done"
+    info["status"] = "completed"
     info["completed_at"] = end.isoformat()
     try:
         start = datetime.fromisoformat(info["started_at"])
@@ -354,6 +420,12 @@ def process_video(name: str, info: dict, status: dict) -> bool:
             status["avg_seconds_per_video"] = sum(times) / len(times)
     except Exception:
         pass
+
+    # 清除暫存目錄
+    tmp_path = os.path.join(BASE_DIR, "tmp", name)
+    if os.path.exists(tmp_path):
+        shutil.rmtree(tmp_path)
+        print(f"  🗑️  暫存已清除：{tmp_path}")
 
     status["current"] = None
     recount(status)
@@ -383,7 +455,7 @@ def print_report(status: dict, title="狀態報告"):
 
 # ── 主程式 ────────────────────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(description="批次影片 Pipeline（Step 1-5）")
+    ap = argparse.ArgumentParser(description="批次影片 Pipeline（Step 1-6）")
     ap.add_argument("--dir", default=DEFAULT_DIR, help="影片目錄")
     ap.add_argument("--count", type=int, help="最多處理幾支")
     ap.add_argument("--hours", type=float, help="時間上限（小時）")
@@ -452,14 +524,10 @@ def main():
 
         if ok:
             elapsed = time.time() - start_time
-            print(f"🎉 Pipeline 完成！（本次累計 {elapsed/60:.1f} 分鐘）")
+            print(f"🎉 已完成！（本次累計 {elapsed/60:.1f} 分鐘）")
             notify()
 
     print_report(status, "執行結果")
-    pdone = status["stats"]["pipeline_done"]
-    if pdone > 0:
-        print(f"  ➡️  有 {pdone} 支影片等待摘要，執行：")
-        print(f"     python3 batch_summary.py\n")
 
 
 if __name__ == "__main__":
